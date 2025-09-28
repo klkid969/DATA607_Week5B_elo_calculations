@@ -1,0 +1,237 @@
+---
+title: "Assignment 5B – ELO Calculations"
+author: "Kevin Martin"
+date: "2025-09-28"
+output: html_document
+---
+
+## Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(stringr)
+library(knitr)
+theme_set(theme_minimal(base_size = 12))
+```
+
+## 1) Load raw tournament text
+
+> Put `tournamentinfo.txt` in the same folder as this Rmd. If it’s elsewhere, change the `paths` below.
+
+```{r load}
+paths <- c("tournamentinfo.txt", "data/tournamentinfo.txt")
+path <- paths[file.exists(paths)][1]
+stopifnot(!is.na(path))  # fail fast if not found
+
+raw <- readLines(path, warn = FALSE)
+length(raw); head(raw, 20)
+```
+
+## 2) Segment into 2-line player blocks
+
+> Each player record spans **two lines**: a header with pair#, name, points; and a detail line with rating & rounds.
+
+```{r segment}
+clean <- raw |>
+  str_replace_all("\\r", "") |>
+  str_trim(side = "right")
+
+tab <- clean[str_detect(clean, "\\|")]
+
+# Pair lines (header/detail alternating)
+stopifnot(length(tab) %% 2 == 0)
+blocks <- tibble(
+  i = seq(1, length(tab), by = 2),
+  header = tab[i],
+  detail = tab[i + 1]
+)
+
+# Keep only real player headers (start with a number)
+blocks <- blocks |>
+  filter(str_detect(header, "^\\s*\\d+\\s*\\|"))
+
+nrow(blocks); head(blocks, 2)
+```
+
+## 3) Parse fields we need (name, pre-rating, total points, opponents)
+
+```{r parse, message=FALSE, warning=FALSE}
+split_cols <- function(x) {
+  stringr::str_split(x, "\\|")[[1]] |> stringr::str_trim()
+}
+
+# Header: pair #, name, total points (first numeric after name), AND opponents (W/D/L/B/H/U + number)
+parse_header <- function(x) {
+  cols <- split_cols(x)
+  pair_val <- stringr::str_extract(cols[1], "\\d+") |> as.integer()
+  name_val <- cols[2] |> stringr::str_squish() |> stringr::str_to_title()
+
+  # total points = first numeric-looking column after name
+  after_name <- cols[-(1:2)]
+  tp_first <- stringr::str_extract(after_name, "\\d+(?:\\.\\d+)?")
+  total_pts_val <- as.numeric(tp_first[which(!is.na(tp_first))[1]])
+
+  # opponents are on the header line in this file
+  tokens <- stringr::str_extract_all(x, "(?i)\\b[WDLHBU][\\s-]*\\d+")[[1]]
+  opp_nums <- as.integer(stringr::str_extract_all(paste(tokens, collapse=" "), "\\d+")[[1]])
+  opp_nums <- opp_nums[!is.na(opp_nums) & opp_nums > 0]  # drop 0/byes
+
+  tibble::tibble(
+    pair = pair_val,
+    name = name_val,
+    total_pts = total_pts_val,
+    opponents = list(opp_nums)
+  )
+}
+
+# Detail: pre-rating from the detail line (e.g., "R: 1794")
+parse_detail <- function(x) {
+  y <- x |> stringr::str_replace_all("\\t", " ") |> stringr::str_squish()
+  pre <- stringr::str_match(y, "R:\\s*(\\d+)")[,2] |> as.integer()
+  tibble::tibble(pre_rating = pre)
+}
+
+hdr  <- purrr::map_dfr(blocks$header, parse_header)
+dets <- purrr::map_dfr(blocks$detail, parse_detail)
+
+players <- hdr |>
+  dplyr::bind_cols(dets) |>
+  dplyr::filter(!grepl("^Player\\s*Name$", name, ignore.case = TRUE))
+
+# Quick check: opponents should not be all empty
+players |>
+  dplyr::transmute(name, pre_rating, opp_len = lengths(opponents)) |>
+  head(10)
+```
+
+```{r check-players, echo=FALSE}
+stopifnot(exists("players"))
+```
+
+## 4) Compute ELO Expected Score per player
+
+> Formula for expected score of Player A vs Opponent B:  
+> \\( E_A = \\frac{1}{1 + 10^{(R_B - R_A)/400}} \\)
+
+```{r expected}
+# Lookup: pair -> pre_rating
+lookup <- players |> select(pair, pre_rating)
+
+# Expand to one row per (player, opponent)
+opp_tbl <- players |>
+  mutate(opp_pair = opponents) |>
+  select(pair, name, pre_rating, total_pts, opp_pair) |>
+  tidyr::unnest_longer(opp_pair, values_to = "opp_pair", keep_empty = TRUE) |>
+  mutate(opp_pair = as.integer(opp_pair)) |>
+  filter(!is.na(opp_pair), opp_pair > 0, opp_pair %in% players$pair)
+
+# Attach opponent pre-ratings
+opp_joined <- opp_tbl |>
+  left_join(lookup, by = c("opp_pair" = "pair"), suffix = c("", "_opp"))
+
+# Expected score for each game
+elo_expected <- opp_joined |>
+  mutate(Expected = 1 / (1 + 10 ^ ((pre_rating_opp - pre_rating) / 400)))
+
+# Sum expected per player
+expected_total <- elo_expected |>
+  group_by(pair) |>
+  summarise(Expected_Total = sum(Expected, na.rm = TRUE), .groups = "drop")
+
+# Join back to players; compute performance difference
+results <- players |>
+  select(pair, name, pre_rating, total_pts) |>
+  left_join(expected_total, by = "pair") |>
+  mutate(Expected_Total = replace_na(Expected_Total, 0),
+         Performance_Diff = total_pts - Expected_Total)
+
+knitr::kable(results |> arrange(desc(Performance_Diff)) |> head(10),
+             caption = "Top 10 by Performance Difference (Actual - Expected)",
+             digits = 2)
+```
+
+## 5) Top 5 Overperformers & Underperformers
+
+```{r top5, echo=FALSE}
+# Recompute defensively in case this chunk runs alone
+top_over  <- results |> dplyr::arrange(dplyr::desc(Performance_Diff)) |> dplyr::slice_head(n = 5)
+top_under <- results |> dplyr::arrange(Performance_Diff)              |> dplyr::slice_head(n = 5)
+
+knitr::kable(
+  top_over |> dplyr::select(name, `Pre-Rating` = pre_rating, `Actual` = total_pts,
+                            `Expected` = Expected_Total,
+                            `Diff = Actual - Expected` = Performance_Diff),
+  caption = "Top 5 Overperformers",
+  digits = 2
+)
+
+knitr::kable(
+  top_under |> dplyr::select(name, `Pre-Rating` = pre_rating, `Actual` = total_pts,
+                             `Expected` = Expected_Total,
+                             `Diff = Actual - Expected` = Performance_Diff),
+  caption = "Top 5 Underperformers",
+  digits = 2
+)
+```
+
+## 6) (Optional) Plot Performance Difference
+
+```{r top15-plot, echo=FALSE, fig.width=7, fig.height=6}
+top15 <- results |> dplyr::slice_max(order_by = abs(Performance_Diff), n = 15)
+ggplot2::ggplot(top15,
+       ggplot2::aes(x = reorder(stringr::str_wrap(name, 18), Performance_Diff),
+                    y = Performance_Diff,
+                    fill = Performance_Diff > 0)) +
+  ggplot2::geom_col() +
+  ggplot2::coord_flip() +
+  ggplot2::labs(title = "Actual − Expected Score (Top 15 by Magnitude)",
+                x = "Player", y = "Performance Difference") +
+  ggplot2::theme_minimal(base_size = 12) +
+  ggplot2::theme(legend.position = "none")
+```
+
+## 7) Export CSV
+
+```{r export}
+out <- results |>
+  transmute(
+    Name = name,
+    `Pre-Rating` = pre_rating,
+    `Actual Score` = total_pts,
+    `Expected Score` = round(Expected_Total, 2),
+    `Performance Diff (Actual-Expected)` = round(Performance_Diff, 2)
+  )
+
+readr::write_csv(out, "assignment_5B_elo_results.csv")
+"Saved: assignment_5B_elo_results.csv"
+```
+
+## 8) Brief write-up 
+
+**Method.** I used the standard ELO expected score formula  
+\(E = \frac{1}{1 + 10^{(R_{opp}-R_{self})/400}}\)  
+to compute each player’s expected score in every round from pre-ratings, then summed the expectations per player. I compared **Actual** tournament points to **Expected** to get a performance difference (Actual − Expected).
+
+**Overall picture.** Average expected points across all players was `r round(mean(results$Expected_Total, na.rm = TRUE), 2)`.  
+The average performance difference was `r round(mean(results$Performance_Diff, na.rm = TRUE), 2)`, indicating that, on average, players performed about as ELO predicted, with notable individual outliers.
+
+**Top performers.** The largest positive differences (overperformance) were:  
+- `r top_over$name[1]` (`r round(top_over$Performance_Diff[1], 2)`)  
+- `r top_over$name[2]` (`r round(top_over$Performance_Diff[2], 2)`)  
+- `r top_over$name[3]` (`r round(top_over$Performance_Diff[3], 2)`)  
+- `r top_over$name[4]` (`r round(top_over$Performance_Diff[4], 2)`)  
+- `r top_over$name[5]` (`r round(top_over$Performance_Diff[5], 2)`)
+
+**Underperformers.** The largest negative differences were:  
+- `r top_under$name[1]` (`r round(top_under$Performance_Diff[1], 2)`)  
+- `r top_under$name[2]` (`r round(top_under$Performance_Diff[2], 2)`)  
+- `r top_under$name[3]` (`r round(top_under$Performance_Diff[3], 2)`)  
+- `r top_under$name[4]` (`r round(top_under$Performance_Diff[4], 2)`)  
+- `r top_under$name[5]` (`r round(top_under$Performance_Diff[5], 2)`)
+
+**Interpretation.** Positive differences suggest players outperformed what their rating implied (could be improvement, preparation, or favorable pairings). Negative differences suggest the opposite (tough opposition, form, or variance). With short events, variance is meaningful—so these signals are **directional**, not definitive.
+
+**Limitations & next steps.** This uses **pre-ratings** and assumes independence between rounds. A fuller model could weight by color (W/B), incorporate byes/forfeits, or estimate a provisional rating change \( \Delta R = K \times (\text{Actual} - \text{Expected}) \). Repeating this across multiple tournaments would separate noise from trend.
+
+
+
